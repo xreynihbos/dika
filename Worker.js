@@ -1,130 +1,65 @@
 export default {
   async fetch(request, env) {
-    if (request.method === "POST") {
-      try {
-        const update = await request.json();
-        console.log("Update received:", JSON.stringify(update));
+    try {
+      // Ambil secrets
+      const TELEGRAM_TOKEN = env.TELEGRAM_TOKEN;
+      const HF_TOKEN = env.HF_TOKEN;
 
-        // ===== Handle text messages =====
-        if (update.message && update.message.text) {
-          const chatId = update.message.chat.id;
-          const prompt = update.message.text;
-
-          // Balas sementara
-          await sendMessage(chatId, "⏳ Prompt diterima ✅", env);
-
-          // Tambah ke queue
-          addToQueue({ chatId, prompt, env });
-
-          // Kirim tombol inline
-          await sendMessage(chatId, `Prompt: <b>${prompt}</b>`, env, generateButtons(prompt));
-        }
-
-        // ===== Handle callback buttons =====
-        if (update.callback_query) {
-          const [action, prompt] = update.callback_query.data.split("|");
-          const chatId = update.callback_query.message.chat.id;
-
-          if (action === "retry") {
-            await sendMessage(chatId, "🔁 Mengulang... masuk antrean lagi.", env);
-            addToQueue({ chatId, prompt, env });
-          }
-        }
-
-        return new Response("OK");
-      } catch (err) {
-        console.error(err);
-        return new Response("Error processing update", { status: 500 });
+      // Hanya proses POST request
+      if (request.method !== "POST") {
+        return new Response("Use POST method", { status: 405 });
       }
+
+      // Parsing JSON body dengan aman
+      let reqJson;
+      try {
+        reqJson = await request.json();
+      } catch (e) {
+        return new Response("Invalid JSON body", { status: 400 });
+      }
+
+      const chatId = reqJson.message?.chat?.id;
+      const text = reqJson.message?.text;
+
+      if (!chatId || !text) {
+        return new Response("Invalid Telegram request", { status: 400 });
+      }
+
+      // In-memory chat history per user
+      if (!globalThis.chatHistory) globalThis.chatHistory = {};
+      if (!globalThis.chatHistory[chatId]) globalThis.chatHistory[chatId] = [];
+      globalThis.chatHistory[chatId].push({ role: "user", content: text });
+
+      // Panggil Hugging Face API
+      const hfRes = await fetch("https://router.huggingface.co/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${HF_TOKEN}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          messages: globalThis.chatHistory[chatId],
+          model: "meta-llama/Llama-3.2-3B-Instruct:novita",
+          stream: false
+        })
+      });
+
+      const hfData = await hfRes.json();
+      const reply = hfData.choices?.[0]?.message?.content || "Maaf, saya tidak bisa membalas sekarang.";
+
+      globalThis.chatHistory[chatId].push({ role: "assistant", content: reply });
+
+      // Kirim balasan ke Telegram
+      await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: reply })
+      });
+
+      return new Response(JSON.stringify({ status: "ok", reply }), { status: 200 });
+
+    } catch (e) {
+      return new Response(JSON.stringify({ error: e.toString() }), { status: 500 });
     }
-
-    return new Response("Worker is running");
   }
-};
-
-// ===== Queue system =====
-const queue = [];
-let isProcessing = false;
-
-function addToQueue(task) {
-  queue.push(task);
-  processQueue();
-}
-
-async function processQueue() {
-  if (isProcessing || queue.length === 0) return;
-
-  isProcessing = true;
-  const task = queue.shift();
-
-  try {
-    const imgArrayBuffer = await generateImage(task.prompt, task.env);
-    await sendPhoto(task.chatId, imgArrayBuffer, `Prompt: ${task.prompt}`, task.env);
-  } catch (err) {
-    console.error(err);
-    await sendMessage(task.chatId, `❌ Gagal generate gambar: ${err.message}`, task.env);
-  }
-
-  isProcessing = false;
-  setTimeout(processQueue, 500);
-}
-
-// ===== Functions =====
-async function sendMessage(chatId, text, env, extra = {}) {
-  return fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text: text, parse_mode: "HTML", ...extra })
-  });
-}
-
-async function sendPhoto(chatId, arrayBuffer, caption, env) {
-  const formData = new FormData();
-  formData.append("chat_id", chatId);
-  formData.append("caption", caption);
-  formData.append("photo", new Blob([arrayBuffer]), "image.png");
-
-  return fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendPhoto`, {
-    method: "POST",
-    body: formData
-  });
-}
-
-// ===== Generate image using router HF (rupeshs/LCM-runwayml-stable-diffusion-v1-5) =====
-async function generateImage(prompt, env) {
-  const res = await fetch("https://router.huggingface.co/v1/models/rupeshs/LCM-runwayml-stable-diffusion-v1-5", {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${env.HF_TOKEN}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      inputs: prompt,
-      options: { wait_for_model: true }
-    })
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`HF fetch failed: ${text}`);
-  }
-
-  const json = await res.json();
-
-  if (!json.data || !json.data[0] || !json.data[0].image) {
-    throw new Error("HF response invalid: no image data");
-  }
-
-  const base64 = json.data[0].image;
-  const binary = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-  return binary.buffer;
-}
-
-// ===== Inline button =====
-function generateButtons(prompt) {
-  return {
-    reply_markup: {
-      inline_keyboard: [[{ text: "🔄 Ulangi", callback_data: `retry|${prompt}` }]]
-    }
-  };
 }
